@@ -46,6 +46,12 @@ import { AdminAccessModal } from './components/Modals/AdminAccessModal';
 import { BrandInsigniaModal } from './components/Modals/BrandInsigniaModal';
 import { CustomerWalletModal } from './components/FinTech/CustomerWalletModal';
 import { TutorialTooltip, TutorialTooltipData } from './components/Common/TutorialTooltip';
+import { PhoneHomeHero } from './components/PhoneWeb/PhoneHomeHero';
+import { PhonePostJobPage } from './components/PhoneWeb/PhonePostJobPage';
+import { PhoneJobDetailsPage } from './components/PhoneWeb/PhoneJobDetailsPage';
+import { SecretNegotiationRoom } from './components/PhoneWeb/SecretNegotiationRoom';
+import { PwaInstallBanner } from './components/PhoneWeb/PwaInstallBanner';
+import { ServiceProviderItem, REAL_SERVICE_PROVIDERS } from './data/serviceProvidersData';
 import { 
   ShieldCheck, 
   WifiOff, 
@@ -78,52 +84,88 @@ export default function App() {
   const [currentUserEmail] = useState<string>('marksentongo07@gmail.com');
   const [currentRole, setCurrentRole] = useState<UserRole>('client');
   const [activeTab, setActiveTab] = useState<string>('dashboard');
+  const [routeJobId, setRouteJobId] = useState<string | null>(null);
+  const [routeRoomId, setRouteRoomId] = useState<string | null>(null);
+  const [directoryProviderId, setDirectoryProviderId] = useState<string | null>(null);
+  const [loadingRouteData, setLoadingRouteData] = useState<boolean>(false);
   const [currency, setCurrency] = useState<Currency>('UGX');
   const [language, setLanguage] = useState<Language>('en');
   const [isOffline, setIsOffline] = useState(false);
 
-  // Check URL pathname and server-side authentication from httpOnly cookie
-  useEffect(() => {
-    const path = window.location.pathname;
-    // Redirect /admin and /app/admin to /maximus-admin-2026-secure
+  const syncRouteFromLocation = React.useCallback((path: string, search: string) => {
+    const searchParams = new URLSearchParams(search);
     if (
-      path === '/admin' || 
-      path.startsWith('/admin/') || 
-      path === '/app/admin' || 
+      path === '/admin' ||
+      path.startsWith('/admin/') ||
+      path === '/app/admin' ||
       path.startsWith('/app/admin/')
     ) {
       window.history.replaceState({}, '', '/maximus-admin-2026-secure');
       setIsAdminPortalActive(true);
-    } else if (path.startsWith('/maximus-admin-2026-secure')) {
+      return;
+    }
+    if (path.startsWith('/maximus-admin-2026-secure')) {
       setIsAdminPortalActive(true);
-    } else if (
-      path === '/super-admin' || 
-      path.startsWith('/super-admin/') || 
-      path === '/dashboard' || 
-      path.startsWith('/dashboard/')
-    ) {
-      window.history.replaceState({}, '', '/');
-    } else if (path === '/services' || path.startsWith('/services')) {
-      setActiveTab('services');
+      return;
     }
 
-    const handlePopState = () => {
-      const currentPath = window.location.pathname;
-      if (
-        currentPath.startsWith('/maximus-admin-2026-secure') ||
-        currentPath.startsWith('/admin') ||
-        currentPath.startsWith('/app/admin')
-      ) {
-        setIsAdminPortalActive(true);
-      } else {
-        setIsAdminPortalActive(false);
-      }
+    setIsAdminPortalActive(false);
 
-      if (currentPath === '/services' || currentPath.startsWith('/services')) {
-        setActiveTab('services');
-      } else if (currentPath === '/') {
-        setActiveTab('dashboard');
+    if (path === '/post-job' || path.startsWith('/post-job/')) {
+      setActiveTab('post_job');
+      setRouteJobId(null);
+      setRouteRoomId(null);
+    } else if (path.startsWith('/job/')) {
+      const id = decodeURIComponent(path.replace(/^\/job\//, '').split('/')[0]);
+      setRouteJobId(id || null);
+      setRouteRoomId(null);
+      setActiveTab('job_details');
+    } else if (path.startsWith('/negotiate/')) {
+      const room = decodeURIComponent(path.replace(/^\/negotiate\//, '').split('/')[0]);
+      setRouteRoomId(room || null);
+      setRouteJobId(null);
+      setActiveTab('negotiate');
+    } else if (path === '/services' || path.startsWith('/services') || path === '/directory' || path.startsWith('/directory')) {
+      setDirectoryProviderId(searchParams.get('provider'));
+      setActiveTab('services');
+      setRouteJobId(null);
+      setRouteRoomId(null);
+    } else if (path === '/gps' || path === '/radar') {
+      setActiveTab('gps_radar');
+      setRouteJobId(null);
+      setRouteRoomId(null);
+    } else if (path === '/disputes') {
+      setActiveTab('disputes');
+      setRouteJobId(null);
+      setRouteRoomId(null);
+    } else {
+      if (
+        path === '/super-admin' ||
+        path.startsWith('/super-admin/') ||
+        path === '/dashboard' ||
+        path.startsWith('/dashboard/')
+      ) {
+        window.history.replaceState({}, '', '/');
       }
+      setActiveTab('dashboard');
+      setRouteJobId(null);
+      setRouteRoomId(null);
+    }
+  }, []);
+
+  const navigateTo = React.useCallback((path: string) => {
+    const [pathname, query] = path.split('?');
+    window.history.pushState({}, '', path);
+    syncRouteFromLocation(pathname, query ? `?${query}` : '');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, [syncRouteFromLocation]);
+
+  // Check URL pathname and server-side authentication from httpOnly cookie
+  useEffect(() => {
+    syncRouteFromLocation(window.location.pathname, window.location.search);
+
+    const handlePopState = () => {
+      syncRouteFromLocation(window.location.pathname, window.location.search);
     };
     window.addEventListener('popstate', handlePopState);
 
@@ -140,14 +182,30 @@ export default function App() {
       .catch(() => setIsServerSuperAdmin(false));
 
     return () => window.removeEventListener('popstate', handlePopState);
-  }, []);
+  }, [syncRouteFromLocation]);
 
-  // Entities
+  // Entities (loaded with server persistence so shareable links work across browsers)
   const [icds, setIcds] = useState<ICD[]>(() => getStoredICDs());
   const [jobs, setJobs] = useState<Job[]>(INITIAL_JOBS);
   const [transporters, setTransporters] = useState<Transporter[]>(INITIAL_TRANSPORTERS);
   const [escrows, setEscrows] = useState<EscrowTransaction[]>(INITIAL_ESCROWS);
   const [disputes, setDisputes] = useState<Dispute[]>(INITIAL_DISPUTES);
+
+  useEffect(() => {
+    setLoadingRouteData(true);
+    Promise.all([
+      fetch('/api/jobs').then(r => (r.ok ? r.json() : null)).catch(() => null),
+      fetch('/api/transporters').then(r => (r.ok ? r.json() : null)).catch(() => null),
+    ]).then(([jobsData, transData]) => {
+      if (jobsData?.jobs && Array.isArray(jobsData.jobs) && jobsData.jobs.length > 0) {
+        setJobs(jobsData.jobs);
+      }
+      if (transData?.transporters && Array.isArray(transData.transporters) && transData.transporters.length > 0) {
+        setTransporters(transData.transporters);
+      }
+      setLoadingRouteData(false);
+    });
+  }, []);
 
   // Notifications
   const [notifications, setNotifications] = useState([
@@ -214,6 +272,12 @@ export default function App() {
     setCurrentRole('client');
     setActiveTab('dashboard');
     setShowClientPostCargoModal(false);
+
+    fetch('/api/jobs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(newJob),
+    }).catch(() => {});
 
     // Requirement: After registration, show tutorial tooltip:
     // For Client: "Your cargo posted! Transporters will bid in 5 mins, check bell icon 🔔"
@@ -338,6 +402,12 @@ export default function App() {
     setActiveTab('dashboard');
     setShowTransporterRegisterModal(false);
 
+    fetch('/api/transporters', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(newTransporter),
+    }).catch(() => {});
+
     addNotification(
       'Welcome to Maximus Freight! 🚚',
       `Registered ${allFleetVehicles.length} truck${allFleetVehicles.length > 1 ? 's' : ''} to your fleet. View loads and submit bids.`
@@ -346,7 +416,15 @@ export default function App() {
 
   // Handlers for Job Updates
   const handleUpdateJob = (updatedJob: Job) => {
-    setJobs(prev => prev.map(j => j.id === updatedJob.id ? updatedJob : j));
+    setJobs(prev => {
+      const exists = prev.some(j => j.id === updatedJob.id);
+      return exists ? prev.map(j => j.id === updatedJob.id ? updatedJob : j) : [updatedJob, ...prev];
+    });
+    fetch(`/api/jobs/${encodeURIComponent(updatedJob.id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(updatedJob),
+    }).catch(() => {});
   };
 
   const handleUpdateJobStatus = (jobId: string, newStatus: Job['status']) => {
@@ -568,6 +646,11 @@ export default function App() {
   const handlePostJob = (newJob: Job) => {
     setJobs(prev => [newJob, ...prev]);
     setShowPostJobModal(false);
+    fetch('/api/jobs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(newJob),
+    }).catch(() => {});
     addNotification('New Cargo Broadcasted', `"${newJob.title}" is live for quotes across Uganda.`);
   };
 
@@ -672,13 +755,132 @@ export default function App() {
       }
       return;
     }
-    setActiveTab(tab);
     if (tab === 'services') {
-      window.history.pushState({}, '', '/services');
-    } else if (tab === 'dashboard' || tab === 'my_jobs' || tab === 'available_loads') {
+      navigateTo('/directory');
+    } else if (tab === 'gps_radar' || tab === 'gps_tracking' || tab === 'map') {
+      setActiveTab(tab);
+      window.history.pushState({}, '', '/gps');
+    } else if (tab === 'disputes') {
+      navigateTo('/disputes');
+    } else if (tab === 'post_job') {
+      navigateTo('/post-job');
+    } else {
+      setActiveTab(tab);
+      setRouteJobId(null);
+      setRouteRoomId(null);
       window.history.pushState({}, '', '/');
     }
   };
+
+  // Helper to resolve job & provider from /negotiate/:roomId
+  const resolveRoomDetails = (roomId: string) => {
+    const sortedJobs = [...jobs].sort((a, b) => b.id.length - a.id.length);
+    for (const j of sortedJobs) {
+      if (roomId.startsWith(j.id + '-')) {
+        const pId = roomId.slice(j.id.length + 1);
+        const offer = j.offers.find(o => o.transporterId === pId || o.id === roomId || o.id === pId);
+        const dirProv = REAL_SERVICE_PROVIDERS.find(p => p.id === pId);
+        return {
+          job: j,
+          providerId: pId,
+          providerName: offer?.transporterName || dirProv?.name || 'Verified Provider',
+          providerPhone: offer?.transporterPhone || dirProv?.phone || '+256 782 994 321',
+        };
+      }
+    }
+    const provIdx = roomId.indexOf('-prov-');
+    if (provIdx > 0) {
+      const jId = roomId.slice(0, provIdx);
+      const pId = roomId.slice(provIdx + 1);
+      const j = jobs.find(item => item.id === jId);
+      const offer = j?.offers.find(o => o.transporterId === pId);
+      return {
+        job: j,
+        providerId: pId,
+        providerName: offer?.transporterName || 'Verified Provider',
+        providerPhone: offer?.transporterPhone || '+256 782 994 321',
+      };
+    }
+    return { job: undefined, providerId: roomId, providerName: 'Verified Provider', providerPhone: '' };
+  };
+
+  // Start direct secret negotiation from Services Directory
+  const handleStartDirectSecretNegotiation = async (provider: ServiceProviderItem) => {
+    const storedPhone = (typeof window !== 'undefined' && localStorage.getItem('maximus_verified_phone')) || '+256 701 982345';
+    if (typeof window !== 'undefined' && !localStorage.getItem('maximus_verified_phone')) {
+      localStorage.setItem('maximus_verified_phone', storedPhone);
+    }
+
+    const consultJobId = `job-quote-${Date.now().toString().slice(-5)}`;
+    const consultJob: Job = {
+      id: consultJobId,
+      title: `Direct Quote & Logistics Request with ${provider.name}`,
+      clientId: 'client-' + Date.now(),
+      clientName: 'MAXIMUS Client',
+      clientPhone: storedPhone,
+      cargoDescription: `Direct secret consultation with ${provider.name} (${provider.categoryLabel}) — ${provider.location}.`,
+      weightTons: 20,
+      category: 'General Freight',
+      pickupLocation: { name: 'Mombasa Port CFS, Kenya', address: 'Mombasa Port', lat: -4.0435, lng: 39.6682 },
+      deliveryLocation: { name: 'Kampala ICD, Uganda', address: 'Kampala ICD', lat: 0.3476, lng: 32.5825 },
+      estimatedDistanceKm: 1160,
+      marketPriceEstimateUGX: 4500000,
+      adminFeeUGX: 360000,
+      clientBudgetUGX: 4500000,
+      isNegotiable: true,
+      desiredVehicleType: 'semi_trailer_40ft',
+      status: 'negotiating',
+      pickupDate: 'Immediate',
+      escrowStatus: 'none',
+      createdAt: 'Just now',
+      offers: [
+        {
+          id: `${consultJobId}-${provider.id}`,
+          jobId: consultJobId,
+          transporterId: provider.id,
+          transporterName: provider.name,
+          transporterPhone: provider.phone,
+          transporterRating: 4.9,
+          vehicleOffered: provider.profession,
+          offeredPriceUGX: 4500000,
+          isNegotiable: true,
+          status: 'pending',
+          createdAt: 'Just now',
+          messages: [
+            {
+              id: 'm-init-' + Date.now(),
+              senderRole: 'client',
+              senderName: 'MAXIMUS Client',
+              message: `Hello ${provider.name}, I would like to request a confidential quote for freight / customs clearance along the Mombasa – Kampala corridor.`,
+              timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+              proposedPriceUGX: 4500000,
+              isConfidentialToPartiesAndAdmin: true,
+            },
+          ],
+        },
+      ],
+    };
+
+    setJobs(prev => [consultJob, ...prev]);
+    try {
+      await fetch('/api/jobs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(consultJob),
+      });
+    } catch {
+      // Offline fallback
+    }
+
+    navigateTo(`/negotiate/${consultJobId}-${provider.id}`);
+  };
+
+  // Live Stats for PhoneHomeHero
+  const liveTrucksCount = transporters.reduce((sum, t) => sum + (t.vehicles?.length || 1), 0);
+  const liveJobsDoneCount = jobs.filter(j => j.status === 'delivered').length;
+  const liveEscrowSecuredUGX = escrows
+    .filter(e => e.status === 'held' || e.status === 'released')
+    .reduce((sum, e) => sum + e.totalAmountUGX, 0);
 
   // If on the secret admin route /maximus-admin-2026-secure, render the Secure Admin Lockdown Portal
   if (isAdminPortalActive) {
@@ -778,10 +980,23 @@ export default function App() {
         
         {/* TABS: STRICTLY CONTROLLED PER PERSONA (Client sees GPS Radar, My Jobs, Post Cargo, Disputes; Transporter sees Available Loads, My Bids, GPS Tracking, Disputes) */}
 
-        {/* 1. DASHBOARD / JOBS VIEW */}
+        {/* 1. DASHBOARD / HOME / JOBS VIEW */}
         {(activeTab === 'dashboard' || activeTab === 'my_jobs' || activeTab === 'available_loads' || activeTab === 'my_bids') && (
           <div className="space-y-6">
             
+            {/* Phone-First Hero Portal (maximus.link) */}
+            <PhoneHomeHero
+              currency={currency}
+              language={language}
+              trucksCount={liveTrucksCount}
+              jobsDoneCount={liveJobsDoneCount}
+              escrowSecuredUGX={liveEscrowSecuredUGX}
+              onNeedTransport={() => navigateTo('/post-job')}
+              onOfferServices={() => navigateTo('/directory')}
+              onBrowseDirectory={() => navigateTo('/directory')}
+              onOpenGpsRadar={() => handleTabChange('gps_radar')}
+            />
+
             {/* 2 Big Cards Side-by-Side: Card 1 (I NEED A TRUCK) + Card 2 (I HAVE A TRUCK) */}
             <DualHeroCards
               currency={currency}
@@ -833,6 +1048,101 @@ export default function App() {
             )}
           </div>
         )}
+
+        {/* 1B. POST CARGO PAGE (/post-job) -> Generates active /job/:id link */}
+        {activeTab === 'post_job' && (
+          <PhonePostJobPage
+            currency={currency}
+            language={language}
+            onJobCreated={(newJob) => {
+              setJobs(prev => [newJob, ...prev.filter(j => j.id !== newJob.id)]);
+              addNotification(
+                'Private Job Link Live',
+                `Shareable bidding link created for "${newJob.title}".`
+              );
+            }}
+            onOpenJobLink={(jobId) => navigateTo(`/job/${jobId}`)}
+            onBackToHome={() => navigateTo('/')}
+          />
+        )}
+
+        {/* 1C. JOB DETAILS & BLIND BIDDING PAGE (/job/:jobId) */}
+        {activeTab === 'job_details' && (() => {
+          const matchedJob = jobs.find(j => j.id === routeJobId);
+          if (!matchedJob) {
+            return (
+              <div className="max-w-lg mx-auto p-8 rounded-3xl bg-[#0E1E33] border border-white/10 text-center space-y-4">
+                <h2 className="text-xl font-black text-white">
+                  {loadingRouteData ? 'Loading Shipment Link...' : `Shipment #${routeJobId} Not Found`}
+                </h2>
+                <p className="text-xs text-slate-400">
+                  {loadingRouteData
+                    ? 'Fetching encrypted job details from MAXIMUS Corridor Dispatch...'
+                    : 'This freight link may have expired or been removed.'}
+                </p>
+                <button
+                  onClick={() => navigateTo('/')}
+                  className="px-5 py-2.5 bg-[#C9A86A] text-slate-950 font-bold text-xs rounded-xl"
+                >
+                  Back to Home
+                </button>
+              </div>
+            );
+          }
+          return (
+            <PhoneJobDetailsPage
+              job={matchedJob}
+              currency={currency}
+              language={language}
+              isAdmin={currentRole === 'admin' || isServerSuperAdmin}
+              onStartNegotiation={(updatedJob, providerId) => {
+                handleUpdateJob(updatedJob);
+                navigateTo(`/negotiate/${updatedJob.id}-${providerId}`);
+              }}
+              onUpdateJob={handleUpdateJob}
+              onBack={() => navigateTo('/')}
+            />
+          );
+        })()}
+
+        {/* 1D. SECRET 2-PARTY NEGOTIATION ROOM (/negotiate/:roomId) */}
+        {activeTab === 'negotiate' && routeRoomId && (() => {
+          const room = resolveRoomDetails(routeRoomId);
+          if (!room.job) {
+            return (
+              <div className="max-w-lg mx-auto p-8 rounded-3xl bg-[#0E1E33] border border-white/10 text-center space-y-4">
+                <h2 className="text-xl font-black text-white">
+                  {loadingRouteData ? 'Unlocking Secret Negotiation Room...' : 'Negotiation Room Not Found'}
+                </h2>
+                <p className="text-xs text-slate-400">
+                  {loadingRouteData
+                    ? 'Verifying bilateral channel keys...'
+                    : 'Check your room link or return to the MAXIMUS directory.'}
+                </p>
+                <button
+                  onClick={() => navigateTo('/')}
+                  className="px-5 py-2.5 bg-[#C9A86A] text-slate-950 font-bold text-xs rounded-xl"
+                >
+                  Back to Home
+                </button>
+              </div>
+            );
+          }
+          return (
+            <SecretNegotiationRoom
+              job={room.job}
+              providerId={room.providerId}
+              providerName={room.providerName}
+              providerPhone={room.providerPhone}
+              isAdmin={currentRole === 'admin' || isServerSuperAdmin}
+              currency={currency}
+              language={language}
+              onUpdateJob={handleUpdateJob}
+              onOpenEscrow={(j) => setActiveEscrowJob(j)}
+              onBack={() => navigateTo(`/job/${room.job!.id}`)}
+            />
+          );
+        })()}
 
         {/* 2. GPS RADAR (CLIENT: HIS TRUCK ONLY) OR GPS TRACKING (TRANSPORTER) */}
         {(activeTab === 'gps_radar' || activeTab === 'gps_tracking' || activeTab === 'map') && (
@@ -917,7 +1227,7 @@ export default function App() {
           </div>
         )}
 
-        {/* 4. SERVICES DIRECTORY & REAL CONTACTS DATABASE (/services) */}
+        {/* 4. SERVICES DIRECTORY & REAL CONTACTS DATABASE (/services & /directory) */}
         {activeTab === 'services' && (
           <ServicesMarketplace
             currency={currency}
@@ -926,9 +1236,11 @@ export default function App() {
             jobs={jobs}
             transporters={transporters}
             onOpenNegotiation={(job) => setActiveNegotiationJob(job)}
-            onAddJob={(newJob) => setJobs(prev => [newJob, ...prev])}
+            onStartDirectSecretNegotiation={handleStartDirectSecretNegotiation}
+            onAddJob={(newJob) => handlePostJob(newJob)}
             onAddTransporter={(newTrans) => setTransporters(prev => [newTrans, ...prev])}
             isAdmin={currentRole === 'admin' || isServerSuperAdmin}
+            initialProviderId={directoryProviderId}
           />
         )}
 
@@ -1165,6 +1477,9 @@ export default function App() {
           }}
         />
       )}
+
+      {/* 15. Mobile PWA Add-to-Home-Screen Banner */}
+      <PwaInstallBanner />
 
     </div>
   );

@@ -1,10 +1,13 @@
 import express, { Request, Response, NextFunction } from 'express';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import cookieParser from 'cookie-parser';
 import bcrypt from 'bcryptjs';
 import { GoogleGenAI, Type } from '@google/genai';
+import { INITIAL_JOBS, INITIAL_TRANSPORTERS, INITIAL_ESCROWS } from './src/data/mockData.ts';
+import type { Job, JobOffer, Transporter, EscrowTransaction } from './src/types/index.ts';
 
 dotenv.config();
 
@@ -12,7 +15,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
-const PORT = process.env.PORT || 8080;
+const PORT = process.env.PORT || 3000;
 
 // Security & Hardening Middleware
 app.disable('x-powered-by');
@@ -1033,6 +1036,475 @@ app.get('/api/admin/escrow', (_req: Request, res: Response) => {
     totalHeldEscrowUGX: 8900000,
     totalCommissionsEarnedUGX: 890000,
   });
+});
+
+// -------------------------------------------------------------
+// ACTIVE LINK PERSISTENCE: JOBS, BLIND OFFERS & SECRET ROOMS
+// -------------------------------------------------------------
+const DATA_DIR = path.resolve(__dirname, '.data');
+const STORE_FILE = path.join(DATA_DIR, 'maximus-store.json');
+
+interface PersistedStore {
+  jobs: Job[];
+  transporters: Transporter[];
+  escrows: EscrowTransaction[];
+  customProviders: any[];
+}
+
+function loadStore(): PersistedStore {
+  try {
+    if (fs.existsSync(STORE_FILE)) {
+      const raw = fs.readFileSync(STORE_FILE, 'utf-8');
+      const parsed = JSON.parse(raw);
+      return {
+        jobs: Array.isArray(parsed.jobs) && parsed.jobs.length > 0 ? parsed.jobs : [...INITIAL_JOBS],
+        transporters: Array.isArray(parsed.transporters) && parsed.transporters.length > 0 ? parsed.transporters : [...INITIAL_TRANSPORTERS],
+        escrows: Array.isArray(parsed.escrows) && parsed.escrows.length > 0 ? parsed.escrows : [...INITIAL_ESCROWS],
+        customProviders: Array.isArray(parsed.customProviders) ? parsed.customProviders : [],
+      };
+    }
+  } catch (err) {
+    console.warn('[MAXIMUS Store] Could not read persisted store, using defaults:', err);
+  }
+  return {
+    jobs: [...INITIAL_JOBS],
+    transporters: [...INITIAL_TRANSPORTERS],
+    escrows: [...INITIAL_ESCROWS],
+    customProviders: [],
+  };
+}
+
+const persistedStore: PersistedStore = loadStore();
+
+function saveStore() {
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    fs.writeFileSync(STORE_FILE, JSON.stringify(persistedStore, null, 2), 'utf-8');
+  } catch (err) {
+    console.warn('[MAXIMUS Store] Could not write persisted store:', err);
+  }
+}
+
+function normalizePhoneTail(phone: string | undefined | null): string {
+  if (!phone) return '';
+  const digits = String(phone).replace(/[^0-9]/g, '');
+  return digits.length >= 9 ? digits.slice(-9) : digits;
+}
+
+function phonesMatch(a: string | undefined | null, b: string | undefined | null): boolean {
+  const ca = normalizePhoneTail(a);
+  const cb = normalizePhoneTail(b);
+  if (!ca || !cb || ca.length < 7 || cb.length < 7) return false;
+  return ca === cb || ca.includes(cb) || cb.includes(ca);
+}
+
+function parseRoomId(roomId: string): { job: Job | undefined; providerId: string } {
+  // Match longest existing job.id prefix first (handles hyphenated IDs like job-corridor-1234-prov-5678)
+  const sortedJobs = [...persistedStore.jobs].sort((a, b) => b.id.length - a.id.length);
+  for (const job of sortedJobs) {
+    if (roomId.startsWith(job.id + '-')) {
+      return { job, providerId: roomId.slice(job.id.length + 1) };
+    }
+  }
+  // Fallback: split at -prov- or -trans- or last hyphen
+  const provIdx = roomId.indexOf('-prov-');
+  if (provIdx > 0) {
+    const jobId = roomId.slice(0, provIdx);
+    return {
+      job: persistedStore.jobs.find(j => j.id === jobId),
+      providerId: roomId.slice(provIdx + 1),
+    };
+  }
+  const transIdx = roomId.indexOf('-trans-');
+  if (transIdx > 0) {
+    const jobId = roomId.slice(0, transIdx);
+    return {
+      job: persistedStore.jobs.find(j => j.id === jobId),
+      providerId: roomId.slice(transIdx + 1),
+    };
+  }
+  const lastDash = roomId.lastIndexOf('-');
+  if (lastDash > 0) {
+    const jobId = roomId.slice(0, lastDash);
+    return {
+      job: persistedStore.jobs.find(j => j.id === jobId),
+      providerId: roomId.slice(lastDash + 1),
+    };
+  }
+  return { job: undefined, providerId: roomId };
+}
+
+// Live stats for PhoneHomeHero
+app.get('/api/stats', (_req: Request, res: Response) => {
+  const trucksCount = persistedStore.transporters.reduce(
+    (sum, t) => sum + (t.vehicles?.length || 1),
+    0
+  );
+  const jobsDoneCount = persistedStore.jobs.filter(j => j.status === 'delivered').length;
+  const escrowSecuredUGX = persistedStore.escrows
+    .filter(e => e.status === 'held' || e.status === 'released')
+    .reduce((sum, e) => sum + e.totalAmountUGX, 0);
+
+  return res.json({
+    trucksCount,
+    jobsDoneCount,
+    escrowSecuredUGX,
+    totalJobsCount: persistedStore.jobs.length,
+  });
+});
+
+// List active jobs
+app.get('/api/jobs', (_req: Request, res: Response) => {
+  return res.json({ jobs: persistedStore.jobs });
+});
+
+// Fetch single job by ID (for shareable /job/:jobId links)
+app.get('/api/jobs/:jobId', (req: Request, res: Response) => {
+  const { jobId } = req.params;
+  const job = persistedStore.jobs.find(j => j.id === jobId);
+  if (!job) {
+    return res.status(404).json({ error: 'Job not found' });
+  }
+  return res.json({ job });
+});
+
+// Create & persist a new cargo job
+app.post('/api/jobs', (req: Request, res: Response) => {
+  const incoming = req.body as Job;
+  if (!incoming || !incoming.title || !incoming.pickupLocation || !incoming.deliveryLocation) {
+    return res.status(400).json({ error: 'Job title, pickup location, and delivery location are required' });
+  }
+
+  const job: Job = {
+    ...incoming,
+    id: incoming.id || `job-corridor-${Math.floor(1000 + Math.random() * 9000)}`,
+    offers: Array.isArray(incoming.offers) ? incoming.offers : [],
+    status: incoming.status || 'open',
+    escrowStatus: incoming.escrowStatus || 'none',
+    createdAt: incoming.createdAt || new Date().toISOString().slice(0, 16).replace('T', ' '),
+  };
+
+  persistedStore.jobs = [job, ...persistedStore.jobs.filter(j => j.id !== job.id)];
+  saveStore();
+
+  // Mirror into Admin Live Bids Board
+  adminLiveBids.unshift({
+    cargoId: job.id,
+    client: job.clientName || 'Client',
+    pickupCountry: job.pickupLocation.name,
+    dropLocation: job.deliveryLocation.name,
+    lowestBidUGX: job.clientBudgetUGX,
+    highestBidUGX: job.clientBudgetUGX,
+    bidCount: job.offers.length,
+    status: 'ACTIVE_BIDDING',
+    assignedTransporter: null,
+    isInternational: /mombasa|kenya|dar|tanzania|kigali|rwanda|juba/i.test(
+      `${job.pickupLocation.name} ${job.deliveryLocation.name}`
+    ),
+  });
+
+  return res.json({
+    success: true,
+    job,
+    shareUrl: `/job/${job.id}`,
+  });
+});
+
+// Update an existing job (status, escrow, POD, offers)
+app.patch('/api/jobs/:jobId', (req: Request, res: Response) => {
+  const { jobId } = req.params;
+  const idx = persistedStore.jobs.findIndex(j => j.id === jobId);
+  if (idx === -1) {
+    return res.status(404).json({ error: 'Job not found' });
+  }
+  persistedStore.jobs[idx] = { ...persistedStore.jobs[idx], ...req.body, id: jobId };
+  saveStore();
+  return res.json({ success: true, job: persistedStore.jobs[idx] });
+});
+
+// Submit a blind bid / create a secret bilateral negotiation room
+app.post('/api/jobs/:jobId/offers', (req: Request, res: Response) => {
+  const { jobId } = req.params;
+  const idx = persistedStore.jobs.findIndex(j => j.id === jobId);
+  if (idx === -1) {
+    return res.status(404).json({ error: 'Job not found' });
+  }
+
+  const offer = req.body as JobOffer;
+  if (!offer || !offer.transporterId || !offer.offeredPriceUGX) {
+    return res.status(400).json({ error: 'Provider ID and offered price are required' });
+  }
+
+  const existingOffers = persistedStore.jobs[idx].offers || [];
+  const filtered = existingOffers.filter(
+    o => o.id !== offer.id && o.transporterId !== offer.transporterId
+  );
+  const nextOffers = [offer, ...filtered];
+
+  persistedStore.jobs[idx] = {
+    ...persistedStore.jobs[idx],
+    status: persistedStore.jobs[idx].status === 'open' ? 'negotiating' : persistedStore.jobs[idx].status,
+    offers: nextOffers,
+  };
+  saveStore();
+
+  const bidRow = adminLiveBids.find(b => b.cargoId === jobId);
+  if (bidRow) {
+    bidRow.bidCount = nextOffers.length;
+    if (!bidRow.lowestBidUGX || offer.offeredPriceUGX < bidRow.lowestBidUGX) {
+      bidRow.lowestBidUGX = offer.offeredPriceUGX;
+    }
+    if (offer.offeredPriceUGX > bidRow.highestBidUGX) {
+      bidRow.highestBidUGX = offer.offeredPriceUGX;
+    }
+  }
+
+  return res.json({
+    success: true,
+    offer,
+    roomId: `${jobId}-${offer.transporterId}`,
+    job: persistedStore.jobs[idx],
+  });
+});
+
+// Secret 2-Party + Admin Negotiation Room GET (enforces phone/admin access control)
+app.get('/api/negotiate/:roomId', (req: Request, res: Response) => {
+  const { roomId } = req.params;
+  const viewerPhone = String(req.query.phone || req.headers['x-viewer-phone'] || '');
+  const isAdmin = req.cookies?.role === 'super_admin' || req.query.admin === 'true';
+
+  const { job, providerId } = parseRoomId(roomId);
+  if (!job) {
+    return res.status(404).json({ error: 'Negotiation room not found' });
+  }
+
+  const offer = job.offers.find(
+    o => o.transporterId === providerId || o.id === `${job.id}-${providerId}` || o.id === providerId
+  );
+
+  const clientPhone = job.clientPhone;
+  const providerPhone = offer?.transporterPhone || '';
+
+  if (!isAdmin && !viewerPhone) {
+    return res.status(401).json({
+      requiresAuth: true,
+      jobSummary: {
+        id: job.id,
+        title: job.title,
+        clientName: job.clientName,
+        pickupLocation: job.pickupLocation,
+        deliveryLocation: job.deliveryLocation,
+        clientBudgetUGX: job.clientBudgetUGX,
+      },
+    });
+  }
+
+  const isClient = phonesMatch(viewerPhone, clientPhone);
+  const isProvider = phonesMatch(viewerPhone, providerPhone);
+
+  if (!isAdmin && !isClient && !isProvider) {
+    return res.status(403).json({
+      error: 'Private negotiation - access denied',
+    });
+  }
+
+  const role = isAdmin ? 'admin' : isProvider ? 'transporter' : 'client';
+  return res.json({
+    authorized: true,
+    role,
+    providerId,
+    job: {
+      ...job,
+      // Strict blind bidding: only return this room's offer unless admin/client
+      offers: isAdmin || isClient ? job.offers : offer ? [offer] : [],
+    },
+    offer: offer || null,
+  });
+});
+
+// Post message / counter-offer into Secret Negotiation Room
+app.post('/api/negotiate/:roomId/messages', (req: Request, res: Response) => {
+  const { roomId } = req.params;
+  const { viewerPhone, isAdmin: bodyAdmin, message, proposedPriceUGX, senderName, providerName, providerPhone } = req.body;
+  const isAdmin = req.cookies?.role === 'super_admin' || Boolean(bodyAdmin);
+
+  const { job, providerId } = parseRoomId(roomId);
+  if (!job) {
+    return res.status(404).json({ error: 'Negotiation room not found' });
+  }
+
+  const jobIdx = persistedStore.jobs.findIndex(j => j.id === job.id);
+  let offer = job.offers.find(
+    o => o.transporterId === providerId || o.id === `${job.id}-${providerId}` || o.id === providerId
+  );
+
+  const effectiveProviderPhone = offer?.transporterPhone || providerPhone || '';
+  const isClient = phonesMatch(viewerPhone, job.clientPhone);
+  const isProvider = phonesMatch(viewerPhone, effectiveProviderPhone);
+
+  if (!isAdmin && !isClient && !isProvider) {
+    return res.status(403).json({ error: 'Private negotiation - access denied' });
+  }
+
+  const effectiveRole: 'client' | 'transporter' | 'admin' = isAdmin
+    ? 'admin'
+    : isProvider
+    ? 'transporter'
+    : 'client';
+
+  const newMsg = {
+    id: 'm-' + Date.now(),
+    senderRole: effectiveRole,
+    senderName:
+      senderName ||
+      (effectiveRole === 'admin'
+        ? 'Super Admin Mark Sentongo (Escrow Arbitrator)'
+        : effectiveRole === 'transporter'
+        ? offer?.transporterName || providerName || 'Verified Provider'
+        : job.clientName),
+    message: String(message || '').trim(),
+    timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+    proposedPriceUGX: proposedPriceUGX ? Number(proposedPriceUGX) : undefined,
+    isConfidentialToPartiesAndAdmin: true,
+  };
+
+  if (!offer) {
+    offer = {
+      id: `${job.id}-${providerId}`,
+      jobId: job.id,
+      transporterId: providerId,
+      transporterName: providerName || 'Verified Service Provider',
+      transporterRating: 4.9,
+      transporterPhone: effectiveProviderPhone,
+      vehicleOffered: 'Corridor Logistics & Transport',
+      offeredPriceUGX: Number(proposedPriceUGX) || job.clientBudgetUGX,
+      counterPriceUGX: proposedPriceUGX ? Number(proposedPriceUGX) : undefined,
+      isNegotiable: true,
+      status: 'countered',
+      createdAt: 'Just now',
+      messages: [newMsg],
+    };
+    persistedStore.jobs[jobIdx].offers = [offer, ...persistedStore.jobs[jobIdx].offers];
+  } else {
+    const updatedOffer: JobOffer = {
+      ...offer,
+      counterPriceUGX: proposedPriceUGX ? Number(proposedPriceUGX) : offer.counterPriceUGX,
+      status: 'countered',
+      messages: [...offer.messages, newMsg],
+    };
+    persistedStore.jobs[jobIdx].offers = persistedStore.jobs[jobIdx].offers.map(o =>
+      o.id === offer!.id ? updatedOffer : o
+    );
+    offer = updatedOffer;
+  }
+
+  persistedStore.jobs[jobIdx].status = 'negotiating';
+  saveStore();
+
+  return res.json({
+    success: true,
+    offer,
+    job: persistedStore.jobs[jobIdx],
+  });
+});
+
+// Accept offer & lock escrow price inside Secret Negotiation Room
+app.post('/api/negotiate/:roomId/accept', (req: Request, res: Response) => {
+  const { roomId } = req.params;
+  const { viewerPhone, isAdmin: bodyAdmin, agreedPriceUGX, escrowFunded } = req.body;
+  const isAdmin = req.cookies?.role === 'super_admin' || Boolean(bodyAdmin);
+
+  const { job, providerId } = parseRoomId(roomId);
+  if (!job) {
+    return res.status(404).json({ error: 'Negotiation room not found' });
+  }
+
+  const jobIdx = persistedStore.jobs.findIndex(j => j.id === job.id);
+  const offer = job.offers.find(
+    o => o.transporterId === providerId || o.id === `${job.id}-${providerId}` || o.id === providerId
+  );
+
+  const isClient = phonesMatch(viewerPhone, job.clientPhone);
+  const isProvider = phonesMatch(viewerPhone, offer?.transporterPhone);
+
+  if (!isAdmin && !isClient && !isProvider) {
+    return res.status(403).json({ error: 'Private negotiation - access denied' });
+  }
+
+  const finalPrice = Number(agreedPriceUGX) || offer?.counterPriceUGX || offer?.offeredPriceUGX || job.clientBudgetUGX;
+
+  if (offer) {
+    persistedStore.jobs[jobIdx].offers = persistedStore.jobs[jobIdx].offers.map(o =>
+      o.id === offer.id ? { ...o, status: 'accepted' } : o
+    );
+  }
+
+  persistedStore.jobs[jobIdx].agreedPriceUGX = finalPrice;
+  persistedStore.jobs[jobIdx].assignedTransporterId = providerId;
+  persistedStore.jobs[jobIdx].status = escrowFunded ? 'booked' : 'escrow_pending';
+  persistedStore.jobs[jobIdx].escrowStatus = escrowFunded ? 'held' : 'none';
+
+  if (escrowFunded) {
+    const platformFee = Math.round(finalPrice * 0.1);
+    const newEscrow: EscrowTransaction = {
+      id: 'esc-' + Date.now(),
+      jobId: job.id,
+      jobTitle: job.title,
+      clientId: job.clientId,
+      clientName: job.clientName,
+      transporterId: providerId,
+      transporterName: offer?.transporterName || 'Verified Provider',
+      totalAmountUGX: finalPrice,
+      platformFeeUGX: platformFee,
+      transporterPayoutUGX: finalPrice - platformFee,
+      paymentMethod: 'MTN_MOMO',
+      status: 'held',
+      referenceNumber: 'MOMO-' + Date.now().toString().slice(-6),
+      createdAt: new Date().toISOString(),
+    };
+    persistedStore.escrows.unshift(newEscrow);
+  }
+
+  saveStore();
+  return res.json({ success: true, job: persistedStore.jobs[jobIdx] });
+});
+
+// Transporters API
+app.get('/api/transporters', (_req: Request, res: Response) => {
+  return res.json({ transporters: persistedStore.transporters });
+});
+
+app.post('/api/transporters', (req: Request, res: Response) => {
+  const newTransporter = req.body as Transporter;
+  if (!newTransporter || !newTransporter.name) {
+    return res.status(400).json({ error: 'Transporter name is required' });
+  }
+  persistedStore.transporters = [
+    newTransporter,
+    ...persistedStore.transporters.filter(t => t.id !== newTransporter.id),
+  ];
+  saveStore();
+  return res.json({ success: true, transporter: newTransporter });
+});
+
+// Custom Registered Worldwide Service Providers API
+app.get('/api/service-providers', (_req: Request, res: Response) => {
+  return res.json({ providers: persistedStore.customProviders });
+});
+
+app.post('/api/service-providers', (req: Request, res: Response) => {
+  const provider = req.body;
+  if (!provider || !provider.name) {
+    return res.status(400).json({ error: 'Provider name is required' });
+  }
+  persistedStore.customProviders = [
+    provider,
+    ...persistedStore.customProviders.filter((p: any) => p.id !== provider.id),
+  ];
+  saveStore();
+  return res.json({ success: true, provider });
 });
 
 // -------------------------------------------------------------

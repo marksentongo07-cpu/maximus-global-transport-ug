@@ -30,8 +30,10 @@ import {
   Lock,
   ChevronRight,
   Boxes,
-  Briefcase
+  Briefcase,
+  QrCode
 } from 'lucide-react';
+import { ProviderQRCodeModal } from '../PhoneWeb/ProviderQRCodeModal';
 
 interface ServicesMarketplaceProps {
   currency: Currency;
@@ -40,9 +42,11 @@ interface ServicesMarketplaceProps {
   jobs?: Job[];
   transporters?: Transporter[];
   onOpenNegotiation?: (job: Job) => void;
+  onStartDirectSecretNegotiation?: (provider: ServiceProviderItem) => void;
   onAddJob?: (job: Job) => void;
   onAddTransporter?: (transporter: Transporter) => void;
   isAdmin?: boolean;
+  initialProviderId?: string | null;
 }
 
 type ExtendedFilter = 
@@ -63,9 +67,11 @@ export const ServicesMarketplace: React.FC<ServicesMarketplaceProps> = ({
   jobs = [],
   transporters = [],
   onOpenNegotiation,
+  onStartDirectSecretNegotiation,
   onAddJob,
   onAddTransporter,
   isAdmin = false,
+  initialProviderId = null,
 }) => {
   // Provider list in state (includes preloaded + newly registered worldwide providers)
   const [providers, setProviders] = useState<ServiceProviderItem[]>(() => {
@@ -83,13 +89,41 @@ export const ServicesMarketplace: React.FC<ServicesMarketplaceProps> = ({
     return REAL_SERVICE_PROVIDERS;
   });
 
+  // Load persisted custom providers from backend so QR links work across devices
+  React.useEffect(() => {
+    fetch('/api/service-providers')
+      .then(r => r.ok ? r.json() : null)
+      .then(data => {
+        if (data?.providers && Array.isArray(data.providers) && data.providers.length > 0) {
+          setProviders(prev => {
+            const merged = [...data.providers, ...prev.filter(p => !data.providers.some((x: any) => x.id === p.id))];
+            return merged;
+          });
+        }
+      })
+      .catch(() => {});
+  }, []);
+
   const [selectedFilter, setSelectedFilter] = useState<ExtendedFilter>('all');
+  const [selectedCountry, setSelectedCountry] = useState<'all' | 'kenya' | 'uganda' | 'tanzania'>('all');
+  const [selectedRoute, setSelectedRoute] = useState<'all' | 'mombasa_kampala' | 'dar_kampala' | 'entebbe'>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   // Linkage Modal States
   const [linkTrucksForProvider, setLinkTrucksForProvider] = useState<ServiceProviderItem | null>(null);
   const [linkClientsForProvider, setLinkClientsForProvider] = useState<ServiceProviderItem | null>(null);
+  const [selectedQrProvider, setSelectedQrProvider] = useState<ServiceProviderItem | null>(null);
+
+  React.useEffect(() => {
+    if (initialProviderId) {
+      const target = providers.find(p => p.id === initialProviderId);
+      if (target) {
+        setSearchQuery(target.name);
+        setToastMessage(`Verified QR Profile Loaded: ${target.name}`);
+      }
+    }
+  }, [initialProviderId]);
 
   // Registration Modal State
   const [showRegisterModal, setShowRegisterModal] = useState(false);
@@ -168,6 +202,12 @@ export const ServicesMarketplace: React.FC<ServicesMarketplaceProps> = ({
       // ignore
     }
 
+    fetch('/api/service-providers', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(newProvider),
+    }).catch(() => {});
+
     setShowRegisterModal(false);
     setNewCompanyName('');
     setNewProfession('');
@@ -188,6 +228,40 @@ export const ServicesMarketplace: React.FC<ServicesMarketplaceProps> = ({
       if (!provider.linkedNeeds?.seekingClients) return false;
     } else if (selectedFilter !== 'all') {
       if (provider.category !== selectedFilter) return false;
+    }
+
+    // Country filter
+    if (selectedCountry === 'kenya') {
+      const isKenya = provider.location.toLowerCase().includes('kenya') || 
+                      provider.location.toLowerCase().includes('mombasa') || 
+                      provider.phone.startsWith('+254');
+      if (!isKenya) return false;
+    } else if (selectedCountry === 'uganda') {
+      const isUganda = provider.location.toLowerCase().includes('uganda') || 
+                       provider.location.toLowerCase().includes('kampala') || 
+                       provider.location.toLowerCase().includes('nakawa') || 
+                       provider.phone.startsWith('+256');
+      if (!isUganda) return false;
+    } else if (selectedCountry === 'tanzania') {
+      const isTz = provider.location.toLowerCase().includes('tanzania') || 
+                   provider.location.toLowerCase().includes('dar');
+      if (!isTz) return false;
+    }
+
+    // Route filter
+    if (selectedRoute === 'mombasa_kampala') {
+      const matchRoute = provider.matchedCorridors?.some(c => c.toLowerCase().includes('mombasa')) ||
+                         provider.location.toLowerCase().includes('mombasa') ||
+                         provider.location.toLowerCase().includes('kampala');
+      if (!matchRoute) return false;
+    } else if (selectedRoute === 'dar_kampala') {
+      const matchRoute = provider.matchedCorridors?.some(c => c.toLowerCase().includes('dar')) ||
+                         provider.location.toLowerCase().includes('dar');
+      if (!matchRoute) return false;
+    } else if (selectedRoute === 'entebbe') {
+      const matchRoute = provider.matchedCorridors?.some(c => c.toLowerCase().includes('entebbe')) ||
+                         provider.location.toLowerCase().includes('entebbe');
+      if (!matchRoute) return false;
     }
 
     if (searchQuery.trim()) {
@@ -384,6 +458,49 @@ export const ServicesMarketplace: React.FC<ServicesMarketplaceProps> = ({
             );
           })}
         </div>
+
+        {/* Country & Route Secondary Filter Row */}
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-white/5 text-xs">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <span className="text-slate-400 font-bold">Country:</span>
+            {[
+              { id: 'all', label: 'All Countries' },
+              { id: 'kenya', label: '🇰🇪 Kenya (Mombasa)' },
+              { id: 'uganda', label: '🇺🇬 Uganda (Kampala)' },
+              { id: 'tanzania', label: '🇹🇿 Tanzania (Dar)' },
+            ].map(c => (
+              <button
+                key={c.id}
+                onClick={() => setSelectedCountry(c.id as any)}
+                className={`px-2.5 py-1 rounded-lg font-bold text-[11px] transition-all ${
+                  selectedCountry === c.id ? 'bg-[#C9A86A] text-slate-950 shadow' : 'bg-slate-900 text-slate-300 hover:text-white'
+                }`}
+              >
+                {c.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <span className="text-slate-400 font-bold">Route:</span>
+            {[
+              { id: 'all', label: 'All Corridors' },
+              { id: 'mombasa_kampala', label: 'Mombasa ➔ Kampala' },
+              { id: 'dar_kampala', label: 'Dar ➔ Kampala' },
+              { id: 'entebbe', label: 'Entebbe Air Hub' },
+            ].map(r => (
+              <button
+                key={r.id}
+                onClick={() => setSelectedRoute(r.id as any)}
+                className={`px-2.5 py-1 rounded-lg font-bold text-[11px] transition-all ${
+                  selectedRoute === r.id ? 'bg-cyan-500 text-slate-950 shadow' : 'bg-slate-900 text-slate-300 hover:text-white'
+                }`}
+              >
+                {r.label}
+              </button>
+            ))}
+          </div>
+        </div>
       </div>
 
       {/* Directory Grid */}
@@ -510,13 +627,48 @@ export const ServicesMarketplace: React.FC<ServicesMarketplaceProps> = ({
               </div>
             </div>
 
-            {/* Bottom Actions: Linkage Buttons + WhatsApp */}
+            {/* Bottom Actions: Linkage Buttons + Quote + WhatsApp + QR */}
             <div className="pt-4 mt-3 border-t border-white/10 space-y-2">
+              {/* Row 1: Secret In-App Quote + Business Card QR */}
+              <div className="grid grid-cols-2 gap-2">
+                {onStartDirectSecretNegotiation ? (
+                  <button
+                    type="button"
+                    onClick={() => onStartDirectSecretNegotiation(provider)}
+                    className="py-2 px-2.5 bg-[#C9A86A] hover:bg-[#d6b77c] text-slate-950 font-black rounded-xl text-[11px] flex items-center justify-center gap-1.5 shadow transition-all active:scale-95 text-center"
+                  >
+                    <MessageSquare className="w-3.5 h-3.5" />
+                    <span>Secret Quote</span>
+                  </button>
+                ) : (
+                  <a
+                    href={`https://wa.me/${provider.phoneRaw || provider.phone.replace(/[^0-9]/g, '')}?text=${encodeURIComponent(`Hello ${provider.name}, I found your verified profile on MAXIMUS Global Transport Link and would like to request a quote for freight / customs clearance.`)}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="py-2 px-2.5 bg-[#C9A86A] hover:bg-[#d6b77c] text-slate-950 font-black rounded-xl text-[11px] flex items-center justify-center gap-1.5 shadow transition-all active:scale-95 text-center"
+                  >
+                    <MessageSquare className="w-3.5 h-3.5" />
+                    <span>Request Quote</span>
+                  </a>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setSelectedQrProvider(provider)}
+                  className="py-2 px-2.5 bg-slate-900 hover:bg-slate-800 text-amber-300 border border-amber-500/40 rounded-xl text-[11px] font-bold flex items-center justify-center gap-1.5 transition-colors"
+                  title="Generate Digital Business Card QR"
+                >
+                  <QrCode className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Business QR</span>
+                </button>
+              </div>
+
+              {/* Row 2: In-App Linkage (Trucks & Clients) */}
               <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"
                   onClick={() => setLinkTrucksForProvider(provider)}
-                  className="py-2 px-2.5 bg-slate-900 hover:bg-slate-800 text-amber-300 border border-amber-500/30 rounded-xl text-[11px] font-bold flex items-center justify-center gap-1.5 transition-colors"
+                  className="py-1.5 px-2 bg-slate-900/80 hover:bg-slate-800 text-slate-300 hover:text-white border border-white/10 rounded-xl text-[10px] font-bold flex items-center justify-center gap-1 transition-colors"
                   title="View matching trucks & fleets registered in Maximus"
                 >
                   <Truck className="w-3 h-3 text-amber-400" />
@@ -526,28 +678,13 @@ export const ServicesMarketplace: React.FC<ServicesMarketplaceProps> = ({
                 <button
                   type="button"
                   onClick={() => setLinkClientsForProvider(provider)}
-                  className="py-2 px-2.5 bg-slate-900 hover:bg-slate-800 text-cyan-300 border border-cyan-500/30 rounded-xl text-[11px] font-bold flex items-center justify-center gap-1.5 transition-colors"
+                  className="py-1.5 px-2 bg-slate-900/80 hover:bg-slate-800 text-slate-300 hover:text-white border border-white/10 rounded-xl text-[10px] font-bold flex items-center justify-center gap-1 transition-colors"
                   title="View clients with cargo looking for clearing or freight forwarding"
                 >
                   <Boxes className="w-3 h-3 text-cyan-400" />
                   <span>Link Clients</span>
                 </button>
               </div>
-
-              {/* Direct WhatsApp Channel */}
-              <a
-                href={`https://wa.me/${provider.phoneRaw || provider.phone.replace(/[^0-9]/g, '')}?text=${encodeURIComponent(`Hello ${provider.name}, I am contacting you via MAXIMUS Global Transport Link regarding a freight / professional service inquiry.`)}`}
-                target="_blank"
-                rel="noopener noreferrer"
-                onClick={() => {
-                  showToast(`WhatsApp quote channel opened for ${provider.name}!`);
-                }}
-                className="w-full py-2.5 px-4 bg-emerald-600 hover:bg-emerald-500 active:scale-[0.99] text-white font-bold rounded-xl shadow-md shadow-emerald-900/30 flex items-center justify-center gap-2 text-xs transition-all text-center"
-              >
-                <MessageSquare className="w-4 h-4 text-white" />
-                <span>Contact via WhatsApp</span>
-                <ArrowRight className="w-3.5 h-3.5" />
-              </a>
             </div>
           </div>
         ))}
@@ -951,6 +1088,13 @@ export const ServicesMarketplace: React.FC<ServicesMarketplaceProps> = ({
             </form>
           </div>
         </div>
+      )}
+      {/* DIGITAL BUSINESS CARD QR MODAL */}
+      {selectedQrProvider && (
+        <ProviderQRCodeModal
+          provider={selectedQrProvider}
+          onClose={() => setSelectedQrProvider(null)}
+        />
       )}
     </div>
   );

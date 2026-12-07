@@ -43,6 +43,7 @@ import { REAL_SERVICE_PROVIDERS, ServiceProviderItem } from '../../data/serviceP
 import { BusinessMovementGraphs } from './BusinessMovementGraphs';
 import { ProfitDistributionSection } from './ProfitDistributionSection';
 import { AdminFinanceDashboard } from './AdminFinanceDashboard';
+import { NegotiationChatModal } from '../Modals/NegotiationChatModal';
 import { Logo } from '../Logo';
 
 interface SecureAdminPortalProps {
@@ -153,6 +154,7 @@ export const SecureAdminPortal: React.FC<SecureAdminPortalProps> = ({
   const [showRegisterDriverOnBehalf, setShowRegisterDriverOnBehalf] = useState(false);
   const [showPostCargoOnBehalf, setShowPostCargoOnBehalf] = useState(false);
   const [showBidOnBehalf, setShowBidOnBehalf] = useState(false);
+  const [adminActiveNegotiationJob, setAdminActiveNegotiationJob] = useState<Job | null>(null);
 
   // Driver on behalf fields
   const [obDriverName, setObDriverName] = useState('');
@@ -1342,21 +1344,58 @@ export const SecureAdminPortal: React.FC<SecureAdminPortalProps> = ({
                         )}
                       </td>
                       <td className="p-3.5 text-right">
-                        {bid.status === 'ASSIGNED' ? (
-                          <span className="text-emerald-400 text-xs font-bold inline-flex items-center gap-1">
-                            <CheckCircle2 className="w-3.5 h-3.5" />
-                            Assigned
-                          </span>
-                        ) : (
+                        <div className="flex items-center justify-end gap-2 flex-wrap">
                           <button
                             type="button"
-                            onClick={() => handleAssignBid(bid.cargoId)}
-                            disabled={assigningCargoId === bid.cargoId}
-                            className="px-3.5 py-1.5 bg-[#C9A86A] hover:bg-[#d6b77c] text-[#0A1931] font-bold rounded-xl text-xs shadow-md transition-all active:scale-95"
+                            onClick={() => {
+                              const matchedJob = jobs.find(j => j.id === bid.cargoId) || {
+                                id: bid.cargoId,
+                                title: `${bid.clientName}'s Cargo: ${bid.pickupCountry} to ${bid.dropLocation}`,
+                                clientId: 'client-' + bid.cargoId,
+                                clientName: bid.clientName,
+                                clientPhone: '+256 700 000 000',
+                                cargoDescription: `Transport shipment: ${bid.pickupCountry} to ${bid.dropLocation}`,
+                                weightTons: 25,
+                                category: 'General Freight' as const,
+                                pickupLocation: { name: bid.pickupCountry, address: bid.pickupCountry, lat: 0.3476, lng: 32.5825 },
+                                deliveryLocation: { name: bid.dropLocation, address: bid.dropLocation, lat: 0.3476, lng: 32.5825 },
+                                estimatedDistanceKm: 1160,
+                                marketPriceEstimateUGX: bid.highestBidUGX || 5000000,
+                                adminFeeUGX: Math.round((bid.highestBidUGX || 5000000) * 0.08),
+                                clientBudgetUGX: bid.highestBidUGX || 5000000,
+                                isNegotiable: true,
+                                desiredVehicleType: 'semi_trailer_20ft',
+                                status: 'open' as const,
+                                pickupDate: 'Immediate',
+                                escrowStatus: 'none' as const,
+                                createdAt: 'Active',
+                                offers: [],
+                              };
+                              setAdminActiveNegotiationJob(matchedJob);
+                            }}
+                            className="px-2.5 py-1.5 bg-slate-900 hover:bg-slate-800 text-amber-300 border border-amber-500/40 font-bold rounded-xl text-xs flex items-center gap-1 shadow-sm transition-all"
+                            title="Open secret 2-party negotiation room as Admin"
                           >
-                            {assigningCargoId === bid.cargoId ? 'Assigning...' : 'Assign Transporter'}
+                            <MessageSquare className="w-3.5 h-3.5" />
+                            <span>Room Chat</span>
                           </button>
-                        )}
+
+                          {bid.status === 'ASSIGNED' ? (
+                            <span className="text-emerald-400 text-xs font-bold inline-flex items-center gap-1">
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              Assigned
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => handleAssignBid(bid.cargoId)}
+                              disabled={assigningCargoId === bid.cargoId}
+                              className="px-3.5 py-1.5 bg-[#C9A86A] hover:bg-[#d6b77c] text-[#0A1931] font-bold rounded-xl text-xs shadow-md transition-all active:scale-95"
+                            >
+                              {assigningCargoId === bid.cargoId ? 'Assigning...' : 'Assign Transporter'}
+                            </button>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -2148,6 +2187,27 @@ export const SecureAdminPortal: React.FC<SecureAdminPortalProps> = ({
               </form>
             </div>
           </div>
+        )}
+
+        {/* Secret Negotiation Room Inspection & On-Behalf Operations */}
+        {adminActiveNegotiationJob && (
+          <NegotiationChatModal
+            job={adminActiveNegotiationJob}
+            currentRole="admin"
+            isAdminMode={true}
+            currency={currency}
+            language={language}
+            onClose={() => setAdminActiveNegotiationJob(null)}
+            onUpdateJob={(updatedJob) => {
+              setAdminActiveNegotiationJob(updatedJob);
+              if (onUpdateJobStatus) {
+                onUpdateJobStatus(updatedJob.id, updatedJob.status);
+              }
+            }}
+            onOpenEscrow={() => {
+              setSuccessNotice(`Escrow release authorized for ${adminActiveNegotiationJob.id}`);
+            }}
+          />
         )}
 
       </main>
