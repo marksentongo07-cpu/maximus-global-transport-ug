@@ -51,6 +51,7 @@ import { PhonePostJobPage } from './components/PhoneWeb/PhonePostJobPage';
 import { PhoneJobDetailsPage } from './components/PhoneWeb/PhoneJobDetailsPage';
 import { SecretNegotiationRoom } from './components/PhoneWeb/SecretNegotiationRoom';
 import { PwaInstallBanner } from './components/PhoneWeb/PwaInstallBanner';
+import { FreightOpsHub, FreightOpsSubTab } from './components/FreightOps/FreightOpsHub';
 import { ServiceProviderItem, REAL_SERVICE_PROVIDERS } from './data/serviceProvidersData';
 import { 
   ShieldCheck, 
@@ -87,6 +88,7 @@ export default function App() {
   const [routeJobId, setRouteJobId] = useState<string | null>(null);
   const [routeRoomId, setRouteRoomId] = useState<string | null>(null);
   const [directoryProviderId, setDirectoryProviderId] = useState<string | null>(null);
+  const [opsInitialTab, setOpsInitialTab] = useState<FreightOpsSubTab>('rates');
   const [loadingRouteData, setLoadingRouteData] = useState<boolean>(false);
   const [currency, setCurrency] = useState<Currency>('UGX');
   const [language, setLanguage] = useState<Language>('en');
@@ -136,6 +138,21 @@ export default function App() {
       setRouteRoomId(null);
     } else if (path === '/disputes') {
       setActiveTab('disputes');
+      setRouteJobId(null);
+      setRouteRoomId(null);
+    } else if (path === '/ops' || path.startsWith('/ops/')) {
+      setOpsInitialTab('rates');
+      setActiveTab('ops');
+      setRouteJobId(null);
+      setRouteRoomId(null);
+    } else if (path === '/rates' || path.startsWith('/rates/')) {
+      setOpsInitialTab('rates');
+      setActiveTab('ops');
+      setRouteJobId(null);
+      setRouteRoomId(null);
+    } else if (path === '/document-ai' || path.startsWith('/document-ai/')) {
+      setOpsInitialTab('documents');
+      setActiveTab('ops');
       setRouteJobId(null);
       setRouteRoomId(null);
     } else {
@@ -762,6 +779,8 @@ export default function App() {
       window.history.pushState({}, '', '/gps');
     } else if (tab === 'disputes') {
       navigateTo('/disputes');
+    } else if (tab === 'ops') {
+      navigateTo('/ops');
     } else if (tab === 'post_job') {
       navigateTo('/post-job');
     } else {
@@ -995,6 +1014,7 @@ export default function App() {
               onOfferServices={() => navigateTo('/directory')}
               onBrowseDirectory={() => navigateTo('/directory')}
               onOpenGpsRadar={() => handleTabChange('gps_radar')}
+              onOpenOpsHub={() => navigateTo('/ops')}
             />
 
             {/* 2 Big Cards Side-by-Side: Card 1 (I NEED A TRUCK) + Card 2 (I HAVE A TRUCK) */}
@@ -1241,6 +1261,30 @@ export default function App() {
             onAddTransporter={(newTrans) => setTransporters(prev => [newTrans, ...prev])}
             isAdmin={currentRole === 'admin' || isServerSuperAdmin}
             initialProviderId={directoryProviderId}
+          />
+        )}
+
+        {/* 5. FREIGHT OPS HUB: RATES, CALCULATORS, DOCUMENT AI, TRIAGE, WORKFLOWS & AUDIT (/ops, /rates, /document-ai) */}
+        {activeTab === 'ops' && (
+          <FreightOpsHub
+            jobs={jobs}
+            initialTab={opsInitialTab}
+            onJobCreated={(newJob) => {
+              setJobs(prev => [newJob, ...prev.filter(j => j.id !== newJob.id)]);
+              addNotification(
+                'Document AI Job Created',
+                `Live cargo job #${newJob.id} created after review.`
+              );
+            }}
+            onOpenJob={(jobId) => navigateTo(`/job/${jobId}`)}
+            onUseRateForPostJob={(rate, total, formula) => {
+              addNotification(
+                'Rate Selected',
+                `${rate.name}: ${rate.currency} ${total.toLocaleString()} (${formula})`
+              );
+              navigateTo('/post-job');
+            }}
+            onBack={() => navigateTo('/')}
           />
         )}
 

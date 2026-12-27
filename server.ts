@@ -7,7 +7,25 @@ import cookieParser from 'cookie-parser';
 import bcrypt from 'bcryptjs';
 import { GoogleGenAI, Type } from '@google/genai';
 import { INITIAL_JOBS, INITIAL_TRANSPORTERS, INITIAL_ESCROWS } from './src/data/mockData.ts';
+import {
+  SEED_RATE_CARDS,
+  SEED_TRANSSHIPMENT_LEGS,
+  SEED_WORKFLOW_RULES,
+  SEED_WORKFLOW_INSTANCES,
+  SEED_AP_VARIANCES,
+  SEED_AUDIT_LOGS,
+} from './src/data/freightOpsSeed.ts';
+import { recalculateWithPreservedSell } from './src/services/chargeCalculator.ts';
 import type { Job, JobOffer, Transporter, EscrowTransaction } from './src/types/index.ts';
+import type {
+  RateCard,
+  AuditLogEntry,
+  TransshipmentLeg,
+  WorkflowRule,
+  WorkflowInstance,
+  ApVarianceRecord,
+  DocAiType,
+} from './src/types/freightOps.ts';
 
 dotenv.config();
 
@@ -1049,6 +1067,12 @@ interface PersistedStore {
   transporters: Transporter[];
   escrows: EscrowTransaction[];
   customProviders: any[];
+  rateCards: RateCard[];
+  auditLogs: AuditLogEntry[];
+  transshipmentLegs: TransshipmentLeg[];
+  workflows: WorkflowRule[];
+  workflowInstances: WorkflowInstance[];
+  apVariances: ApVarianceRecord[];
 }
 
 function loadStore(): PersistedStore {
@@ -1061,6 +1085,12 @@ function loadStore(): PersistedStore {
         transporters: Array.isArray(parsed.transporters) && parsed.transporters.length > 0 ? parsed.transporters : [...INITIAL_TRANSPORTERS],
         escrows: Array.isArray(parsed.escrows) && parsed.escrows.length > 0 ? parsed.escrows : [...INITIAL_ESCROWS],
         customProviders: Array.isArray(parsed.customProviders) ? parsed.customProviders : [],
+        rateCards: Array.isArray(parsed.rateCards) && parsed.rateCards.length > 0 ? parsed.rateCards : [...SEED_RATE_CARDS],
+        auditLogs: Array.isArray(parsed.auditLogs) && parsed.auditLogs.length > 0 ? parsed.auditLogs : [...SEED_AUDIT_LOGS],
+        transshipmentLegs: Array.isArray(parsed.transshipmentLegs) && parsed.transshipmentLegs.length > 0 ? parsed.transshipmentLegs : [...SEED_TRANSSHIPMENT_LEGS],
+        workflows: Array.isArray(parsed.workflows) && parsed.workflows.length > 0 ? parsed.workflows : [...SEED_WORKFLOW_RULES],
+        workflowInstances: Array.isArray(parsed.workflowInstances) && parsed.workflowInstances.length > 0 ? parsed.workflowInstances : [...SEED_WORKFLOW_INSTANCES],
+        apVariances: Array.isArray(parsed.apVariances) && parsed.apVariances.length > 0 ? parsed.apVariances : [...SEED_AP_VARIANCES],
       };
     }
   } catch (err) {
@@ -1071,6 +1101,12 @@ function loadStore(): PersistedStore {
     transporters: [...INITIAL_TRANSPORTERS],
     escrows: [...INITIAL_ESCROWS],
     customProviders: [],
+    rateCards: [...SEED_RATE_CARDS],
+    auditLogs: [...SEED_AUDIT_LOGS],
+    transshipmentLegs: [...SEED_TRANSSHIPMENT_LEGS],
+    workflows: [...SEED_WORKFLOW_RULES],
+    workflowInstances: [...SEED_WORKFLOW_INSTANCES],
+    apVariances: [...SEED_AP_VARIANCES],
   };
 }
 
@@ -1505,6 +1541,652 @@ app.post('/api/service-providers', (req: Request, res: Response) => {
   ];
   saveStore();
   return res.json({ success: true, provider });
+});
+
+// -------------------------------------------------------------
+// FREIGHT OPS HUB APIs: RATES, DOCUMENT AI, TRIAGE, LEGS, WORKFLOWS & AUDIT
+// -------------------------------------------------------------
+
+function todayIso(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function appendAuditLog(entry: Omit<AuditLogEntry, 'id' | 'createdAt' | 'registerDate' | 'valueDate'> & { registerDate?: string; valueDate?: string }) {
+  const now = new Date().toISOString();
+  const record: AuditLogEntry = {
+    id: `aud-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+    actorType: entry.actorType,
+    actorName: entry.actorName,
+    category: entry.category,
+    action: entry.action,
+    detail: entry.detail,
+    entityRef: entry.entityRef,
+    registerDate: entry.registerDate || todayIso(),
+    valueDate: entry.valueDate || todayIso(),
+    createdAt: now,
+  };
+  persistedStore.auditLogs = [record, ...persistedStore.auditLogs].slice(0, 250);
+  saveStore();
+  return record;
+}
+
+// 1. Rates Management CRUD (with sell-price preservation on buying cost updates)
+app.get('/api/rates', (req: Request, res: Response) => {
+  const { mode, side, search, dateField, from, to } = req.query;
+  let items = [...persistedStore.rateCards];
+  if (mode && mode !== 'all') items = items.filter(r => r.mode === mode);
+  if (side && side !== 'all') items = items.filter(r => r.side === side);
+  if (search && String(search).trim()) {
+    const q = String(search).toLowerCase();
+    items = items.filter(
+      r =>
+        r.name.toLowerCase().includes(q) ||
+        r.partnerName.toLowerCase().includes(q) ||
+        r.corridor.toLowerCase().includes(q) ||
+        r.origin.toLowerCase().includes(q) ||
+        r.destination.toLowerCase().includes(q)
+    );
+  }
+  if (from || to) {
+    const field = dateField === 'value' ? 'valueDate' : 'registerDate';
+    if (from) items = items.filter(r => r[field] >= String(from));
+    if (to) items = items.filter(r => r[field] <= String(to));
+  }
+  return res.json({ rates: items });
+});
+
+app.post('/api/rates', (req: Request, res: Response) => {
+  const body = req.body as Partial<RateCard>;
+  if (!body?.name || !body?.origin || !body?.destination) {
+    return res.status(400).json({ error: 'Rate name, origin, and destination are required.' });
+  }
+  const calc = recalculateWithPreservedSell(Number(body.buyCost) || 0, Number(body.sellPrice) || 0, true);
+  const newRate: RateCard = {
+    id: body.id || `rate-${Date.now()}`,
+    name: String(body.name).trim(),
+    mode: (body.mode as RateCard['mode']) || 'inland',
+    side: (body.side as RateCard['side']) || 'sell_general',
+    chargeTypeAccess: (body.chargeTypeAccess as RateCard['chargeTypeAccess']) || 'both',
+    partnerName: String(body.partnerName || 'MAXIMUS Network Partner').trim(),
+    customerName: body.customerName ? String(body.customerName).trim() : undefined,
+    corridor: String(body.corridor || `${body.origin} → ${body.destination}`).trim(),
+    origin: String(body.origin).trim(),
+    destination: String(body.destination).trim(),
+    containerOrUnit: String(body.containerOrUnit || 'General Cargo').trim(),
+    currency: (body.currency as RateCard['currency']) || 'USD',
+    buyCost: calc.buyCost,
+    sellPrice: calc.sellPrice,
+    markupPercent: calc.markupPercent,
+    marginAmount: calc.marginAmount,
+    calculatorMode: (body.calculatorMode as RateCard['calculatorMode']) || 'fixed_plus_weight',
+    fixedAmount: typeof body.fixedAmount === 'number' ? body.fixedAmount : Number(body.fixedAmount) || 0,
+    unitRate: typeof body.unitRate === 'number' ? body.unitRate : Number(body.unitRate) || 0,
+    unitLabel: (body.unitLabel as RateCard['unitLabel']) || 'ton',
+    tiers: Array.isArray(body.tiers) ? body.tiers : undefined,
+    percentageBasis: body.percentageBasis,
+    percentageTiers: Array.isArray(body.percentageTiers) ? body.percentageTiers : undefined,
+    validUntil: body.validUntil || '2027-06-30',
+    registerDate: body.registerDate || todayIso(),
+    valueDate: body.valueDate || todayIso(),
+    updatedAt: new Date().toISOString(),
+    notes: body.notes ? String(body.notes).trim() : undefined,
+  };
+  persistedStore.rateCards = [newRate, ...persistedStore.rateCards.filter(r => r.id !== newRate.id)];
+  appendAuditLog({
+    actorType: 'user',
+    actorName: 'Operations User',
+    category: 'rate',
+    action: 'Created Rate Card',
+    detail: `${newRate.name} (${newRate.currency} buy ${newRate.buyCost} / sell ${newRate.sellPrice}, markup ${newRate.markupPercent}%).`,
+    entityRef: newRate.id,
+    registerDate: newRate.registerDate,
+    valueDate: newRate.valueDate,
+  });
+  return res.json({ success: true, rate: newRate });
+});
+
+app.patch('/api/rates/:id', (req: Request, res: Response) => {
+  const rateId = String(req.params.id);
+  const idx = persistedStore.rateCards.findIndex(r => r.id === rateId);
+  if (idx === -1) return res.status(404).json({ error: 'Rate card not found.' });
+
+  const existing = persistedStore.rateCards[idx];
+  const { buyCost, sellPrice, preserveSellPrice = true, valueDate, notes, chargeTypeAccess } = req.body || {};
+  const nextBuy = buyCost !== undefined ? Number(buyCost) : existing.buyCost;
+  const nextSellInput = sellPrice !== undefined ? Number(sellPrice) : existing.sellPrice;
+  const recalculated = recalculateWithPreservedSell(
+    nextBuy,
+    preserveSellPrice ? existing.sellPrice : nextSellInput,
+    preserveSellPrice,
+    preserveSellPrice ? undefined : existing.markupPercent
+  );
+  const finalSell = preserveSellPrice ? existing.sellPrice : (sellPrice !== undefined ? Number(sellPrice) : recalculated.sellPrice);
+  const finalMargin = Math.round((finalSell - recalculated.buyCost) * 100) / 100;
+  const finalMarkup = recalculated.buyCost > 0 ? Math.round((finalMargin / recalculated.buyCost) * 10000) / 100 : 0;
+
+  const updated: RateCard = {
+    ...existing,
+    buyCost: recalculated.buyCost,
+    sellPrice: finalSell,
+    marginAmount: finalMargin,
+    markupPercent: finalMarkup,
+    valueDate: valueDate || existing.valueDate,
+    notes: notes !== undefined ? String(notes) : existing.notes,
+    chargeTypeAccess: chargeTypeAccess || existing.chargeTypeAccess,
+    updatedAt: new Date().toISOString(),
+  };
+
+  persistedStore.rateCards[idx] = updated;
+  appendAuditLog({
+    actorType: 'user',
+    actorName: 'Operations User',
+    category: 'rate',
+    action: preserveSellPrice ? 'Updated Buy Cost (Sell Price Preserved)' : 'Updated Rate Card Pricing',
+    detail: `${updated.name}: buy ${existing.buyCost} → ${updated.buyCost} ${updated.currency}; sell ${updated.sellPrice} ${updated.currency}; markup ${updated.markupPercent}%.`,
+    entityRef: updated.id,
+    valueDate: updated.valueDate,
+  });
+
+  // Check quote/charge threshold workflow
+  const wfRule = persistedStore.workflows.find(w => w.enabled && w.triggerType === 'quote_charge_threshold');
+  if (wfRule && updated.sellPrice >= (wfRule.thresholdAmount || 3000) && updated.currency === 'USD') {
+    const inst: WorkflowInstance = {
+      id: `wfi-${Date.now()}`,
+      ruleId: wfRule.id,
+      ruleName: wfRule.name,
+      entityRef: updated.id,
+      status: 'awaiting_approval',
+      summary: `${updated.name} sell price (${updated.currency} ${updated.sellPrice.toLocaleString()}) exceeds threshold (${wfRule.thresholdAmount}).`,
+      createdAt: new Date().toISOString(),
+    };
+    wfRule.lastTriggeredAt = inst.createdAt;
+    persistedStore.workflowInstances = [inst, ...persistedStore.workflowInstances].slice(0, 100);
+    saveStore();
+  }
+
+  return res.json({ success: true, rate: updated });
+});
+
+app.delete('/api/rates/:id', (req: Request, res: Response) => {
+  const rateId = String(req.params.id);
+  const existing = persistedStore.rateCards.find(r => r.id === rateId);
+  if (!existing) return res.status(404).json({ error: 'Rate card not found.' });
+  persistedStore.rateCards = persistedStore.rateCards.filter(r => r.id !== rateId);
+  appendAuditLog({
+    actorType: 'user',
+    actorName: 'Operations User',
+    category: 'rate',
+    action: 'Removed Rate Card',
+    detail: `Deleted rate card "${existing.name}".`,
+    entityRef: rateId,
+  });
+  return res.json({ success: true });
+});
+
+// 2. Audit Log API (filter by actorType: system_ai | user and register/value date)
+app.get('/api/audit-logs', (req: Request, res: Response) => {
+  const { actorType, dateField, from, to, category } = req.query;
+  let logs = [...persistedStore.auditLogs];
+  if (actorType && actorType !== 'all') {
+    logs = logs.filter(l => l.actorType === actorType);
+  }
+  if (category && category !== 'all') {
+    logs = logs.filter(l => l.category === category);
+  }
+  if (from || to) {
+    const field = dateField === 'value' ? 'valueDate' : 'registerDate';
+    if (from) logs = logs.filter(l => l[field] >= String(from));
+    if (to) logs = logs.filter(l => l[field] <= String(to));
+  }
+  return res.json({ logs });
+});
+
+app.post('/api/audit-logs', (req: Request, res: Response) => {
+  const body = req.body || {};
+  if (!body.action || !body.detail) {
+    return res.status(400).json({ error: 'Action and detail are required.' });
+  }
+  const entry = appendAuditLog({
+    actorType: body.actorType === 'system_ai' ? 'system_ai' : 'user',
+    actorName: body.actorName || (body.actorType === 'system_ai' ? 'MAXIMUS AI Engine' : 'Operations User'),
+    category: body.category || 'job',
+    action: String(body.action),
+    detail: String(body.detail),
+    entityRef: body.entityRef ? String(body.entityRef) : undefined,
+    registerDate: body.registerDate,
+    valueDate: body.valueDate,
+  });
+  return res.json({ success: true, entry });
+});
+
+// 3. Transshipment / Transit Legs API
+app.get('/api/ops/transshipment-legs', (req: Request, res: Response) => {
+  const { jobId } = req.query;
+  let legs = [...persistedStore.transshipmentLegs];
+  if (jobId && jobId !== 'all') legs = legs.filter(l => l.jobId === String(jobId));
+  legs.sort((a, b) => a.jobId.localeCompare(b.jobId) || a.sequence - b.sequence);
+  return res.json({ legs });
+});
+
+app.post('/api/ops/transshipment-legs', (req: Request, res: Response) => {
+  const body = req.body || {};
+  if (!body.jobId || !body.fromLocation || !body.toLocation) {
+    return res.status(400).json({ error: 'jobId, fromLocation, and toLocation are required.' });
+  }
+  const existingForJob = persistedStore.transshipmentLegs.filter(l => l.jobId === body.jobId);
+  const leg: TransshipmentLeg = {
+    id: `leg-${Date.now()}`,
+    jobId: String(body.jobId),
+    sequence: Number(body.sequence) || existingForJob.length + 1,
+    mode: body.mode || 'inland',
+    fromLocation: String(body.fromLocation).trim(),
+    toLocation: String(body.toLocation).trim(),
+    carrierName: String(body.carrierName || 'Assigned Carrier').trim(),
+    vesselOrPlate: String(body.vesselOrPlate || 'TBD').trim(),
+    etd: body.etd || todayIso(),
+    eta: body.eta || todayIso(),
+    status: body.status || 'planned',
+    autoSyncFromCarrier: Boolean(body.autoSyncFromCarrier),
+    lastCarrierEvent: body.lastCarrierEvent ? String(body.lastCarrierEvent) : undefined,
+    updatedAt: new Date().toISOString(),
+  };
+  persistedStore.transshipmentLegs = [...persistedStore.transshipmentLegs, leg];
+  appendAuditLog({
+    actorType: 'user',
+    actorName: 'Operations User',
+    category: 'transshipment',
+    action: 'Added Transit Leg',
+    detail: `Leg ${leg.sequence} for ${leg.jobId}: ${leg.fromLocation} → ${leg.toLocation} (${leg.vesselOrPlate}).`,
+    entityRef: leg.jobId,
+  });
+  return res.json({ success: true, leg });
+});
+
+app.patch('/api/ops/transshipment-legs/:id', (req: Request, res: Response) => {
+  const legId = String(req.params.id);
+  const idx = persistedStore.transshipmentLegs.findIndex(l => l.id === legId);
+  if (idx === -1) return res.status(404).json({ error: 'Transit leg not found.' });
+  const prev = persistedStore.transshipmentLegs[idx];
+  const updated: TransshipmentLeg = {
+    ...prev,
+    ...req.body,
+    id: legId,
+    updatedAt: new Date().toISOString(),
+  };
+  persistedStore.transshipmentLegs[idx] = updated;
+  appendAuditLog({
+    actorType: req.body?.actorType === 'system_ai' ? 'system_ai' : 'user',
+    actorName: req.body?.actorType === 'system_ai' ? 'Carrier Sync Automation' : 'Operations User',
+    category: 'transshipment',
+    action: 'Updated Transit Leg',
+    detail: `${updated.fromLocation} → ${updated.toLocation} status=${updated.status}, autoSync=${updated.autoSyncFromCarrier}.`,
+    entityRef: updated.jobId,
+  });
+  return res.json({ success: true, leg: updated });
+});
+
+app.delete('/api/ops/transshipment-legs/:id', (req: Request, res: Response) => {
+  const legId = String(req.params.id);
+  persistedStore.transshipmentLegs = persistedStore.transshipmentLegs.filter(l => l.id !== legId);
+  saveStore();
+  return res.json({ success: true });
+});
+
+// 4. Workflows & Instances API
+app.get('/api/ops/workflows', (_req: Request, res: Response) => {
+  return res.json({
+    rules: persistedStore.workflows,
+    instances: persistedStore.workflowInstances,
+  });
+});
+
+app.patch('/api/ops/workflows/:id', (req: Request, res: Response) => {
+  const ruleId = String(req.params.id);
+  const idx = persistedStore.workflows.findIndex(w => w.id === ruleId);
+  if (idx === -1) return res.status(404).json({ error: 'Workflow rule not found.' });
+  persistedStore.workflows[idx] = { ...persistedStore.workflows[idx], ...req.body, id: ruleId };
+  saveStore();
+  return res.json({ success: true, rule: persistedStore.workflows[idx] });
+});
+
+app.post('/api/ops/workflows/trigger', (req: Request, res: Response) => {
+  const { ruleId, triggerType, entityRef, summary } = req.body || {};
+  const rule = persistedStore.workflows.find(
+    w => (ruleId && w.id === ruleId) || (triggerType && w.triggerType === triggerType)
+  );
+  if (!rule) return res.status(404).json({ error: 'Matching workflow rule not found.' });
+  if (!rule.enabled) return res.status(400).json({ error: 'Workflow rule is currently paused.' });
+
+  const instance: WorkflowInstance = {
+    id: `wfi-${Date.now()}`,
+    ruleId: rule.id,
+    ruleName: rule.name,
+    entityRef: String(entityRef || 'Manual Trigger'),
+    status: rule.triggerType === 'quote_charge_threshold' || rule.triggerType === 'ap_variance_detected'
+      ? 'awaiting_approval'
+      : 'completed',
+    summary: String(summary || rule.actionSummary),
+    createdAt: new Date().toISOString(),
+  };
+  rule.lastTriggeredAt = instance.createdAt;
+  persistedStore.workflowInstances = [instance, ...persistedStore.workflowInstances].slice(0, 100);
+  appendAuditLog({
+    actorType: 'system_ai',
+    actorName: 'MAXIMUS Workflow Engine',
+    category: 'workflow',
+    action: `Triggered: ${rule.name}`,
+    detail: instance.summary,
+    entityRef: instance.entityRef,
+  });
+  return res.json({ success: true, instance });
+});
+
+app.patch('/api/ops/workflow-instances/:id', (req: Request, res: Response) => {
+  const instId = String(req.params.id);
+  const idx = persistedStore.workflowInstances.findIndex(i => i.id === instId);
+  if (idx === -1) return res.status(404).json({ error: 'Workflow instance not found.' });
+  persistedStore.workflowInstances[idx] = {
+    ...persistedStore.workflowInstances[idx],
+    status: req.body?.status || 'completed',
+  };
+  appendAuditLog({
+    actorType: 'user',
+    actorName: 'Operations User',
+    category: 'workflow',
+    action: `Workflow Instance ${persistedStore.workflowInstances[idx].status}`,
+    detail: persistedStore.workflowInstances[idx].summary,
+    entityRef: persistedStore.workflowInstances[idx].entityRef,
+  });
+  return res.json({ success: true, instance: persistedStore.workflowInstances[idx] });
+});
+
+// 5. AP Invoice Variance Checks
+app.get('/api/ops/ap-variances', (_req: Request, res: Response) => {
+  return res.json({ variances: persistedStore.apVariances });
+});
+
+app.post('/api/ops/ap-variances', (req: Request, res: Response) => {
+  const body = req.body || {};
+  const agreed = Number(body.agreedAmount) || 0;
+  const billed = Number(body.billedAmount) || 0;
+  const record: ApVarianceRecord = {
+    id: `apv-${Date.now()}`,
+    invoiceRef: String(body.invoiceRef || `INV-${Date.now().toString().slice(-5)}`),
+    partnerName: String(body.partnerName || 'Unknown Vendor'),
+    jobId: body.jobId ? String(body.jobId) : undefined,
+    agreedAmount: agreed,
+    billedAmount: billed,
+    varianceAmount: Math.round((billed - agreed) * 100) / 100,
+    currency: String(body.currency || 'USD'),
+    status: Math.abs(billed - agreed) > 0 ? 'open_review' : 'approved',
+    registerDate: body.registerDate || todayIso(),
+    valueDate: body.valueDate || todayIso(),
+    notes: body.notes ? String(body.notes) : undefined,
+  };
+  persistedStore.apVariances = [record, ...persistedStore.apVariances].slice(0, 100);
+  appendAuditLog({
+    actorType: 'system_ai',
+    actorName: 'MAXIMUS AP Validator',
+    category: 'ap_variance',
+    action: 'Logged AP Invoice Variance Check',
+    detail: `${record.invoiceRef} (${record.partnerName}): agreed ${record.currency} ${agreed} vs billed ${record.currency} ${billed} (diff ${record.varianceAmount}).`,
+    entityRef: record.invoiceRef,
+    registerDate: record.registerDate,
+    valueDate: record.valueDate,
+  });
+  return res.json({ success: true, variance: record });
+});
+
+// 6. Document AI Extraction (Gemini Interactions API: gemini-helium)
+app.post('/api/ai/parse-document', async (req: Request, res: Response) => {
+  try {
+    const { documentType, rawText, fileName } = req.body || {};
+    const docType = (documentType || 'BL') as DocAiType;
+    const text = String(rawText || '').trim();
+    if (!text) {
+      return res.status(400).json({ error: 'Please paste or upload document text to analyze.' });
+    }
+    if (!aiClient) {
+      return res.status(503).json({ error: 'Gemini AI service is not configured on this server. Check GEMINI_API_KEY in Settings > Secrets.' });
+    }
+
+    const activeJobsContext = persistedStore.jobs.slice(0, 12).map(j => ({
+      id: j.id,
+      title: j.title,
+      pickup: j.pickupLocation?.name,
+      dropoff: j.deliveryLocation?.name,
+      client: j.clientName,
+    }));
+    const knownVendors = [
+      'Overseas Freight Forwarders Limited',
+      'Maersk East Africa',
+      'Rift Valley Heavy Haulage Ltd',
+      'Ethiopian Cargo & Uganda Airlines',
+      'Lakeside Cross-Border Fleet',
+      ...persistedStore.customProviders.map((p: any) => p.name).filter(Boolean),
+      ...persistedStore.transporters.map(t => t.name).filter(Boolean),
+    ];
+
+    const interaction = await aiClient.interactions.create({
+      model: 'gemini-helium',
+      store: false,
+      system_instruction:
+        'You are the Document AI extraction engine for MAXIMUS Global Transport Link (East Africa & global freight forwarding). ' +
+        'Extract strictly grounded facts from the provided shipping document text. Do not invent values that are absent; leave optional strings empty or omit them. ' +
+        'For AP_INVOICE, return multiple plausible vendorCandidates if the partner name is ambiguous or abbreviated. ' +
+        'For BOOKING_CONFIRMATION, carefully extract vessel, voyage, shippingLine, ETD, ETA, and cutoffDate. ' +
+        'Match matchedJobId only if there is a clear match with the provided active jobs list.',
+      input:
+        `Document Type: ${docType}\n` +
+        (fileName ? `Filename: ${fileName}\n` : '') +
+        `Known Partners/Vendors: ${JSON.stringify(Array.from(new Set(knownVendors)).slice(0, 30))}\n` +
+        `Active Shipments: ${JSON.stringify(activeJobsContext)}\n\n` +
+        `--- DOCUMENT CONTENT ---\n${text.slice(0, 15000)}`,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'object',
+          properties: {
+            documentType: { type: 'string' },
+            summary: { type: 'string' },
+            confidence: { type: 'number' },
+            shipper: { type: 'string' },
+            consignee: { type: 'string' },
+            partnerName: { type: 'string' },
+            referenceNumber: { type: 'string' },
+            vesselOrFlight: { type: 'string' },
+            voyageNumber: { type: 'string' },
+            shippingLine: { type: 'string' },
+            etd: { type: 'string' },
+            eta: { type: 'string' },
+            cutoffDate: { type: 'string' },
+            origin: { type: 'string' },
+            destination: { type: 'string' },
+            containerNumbers: { type: 'array', items: { type: 'string' } },
+            cargoDescription: { type: 'string' },
+            weightKg: { type: 'number' },
+            volumeCbm: { type: 'number' },
+            totalAmount: { type: 'number' },
+            currency: { type: 'string' },
+            chargeLines: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  description: { type: 'string' },
+                  amount: { type: 'number' },
+                  currency: { type: 'string' },
+                  unit: { type: 'string' },
+                  containerRef: { type: 'string' },
+                },
+                required: ['description', 'amount', 'currency'],
+              },
+            },
+            vendorCandidates: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  name: { type: 'string' },
+                  confidence: { type: 'number' },
+                  source: { type: 'string' },
+                },
+                required: ['name', 'confidence', 'source'],
+              },
+            },
+            warnings: { type: 'array', items: { type: 'string' } },
+            matchedJobId: { type: 'string' },
+          },
+          required: ['documentType', 'summary', 'confidence', 'containerNumbers', 'chargeLines', 'vendorCandidates', 'warnings'],
+        },
+      },
+    });
+
+    const jsonText = interaction.output_text?.trim();
+    if (!jsonText) {
+      return res.status(502).json({ error: 'Gemini returned an empty response while parsing the document.' });
+    }
+    const result = JSON.parse(jsonText);
+    result.documentType = docType;
+
+    appendAuditLog({
+      actorType: 'system_ai',
+      actorName: 'MAXIMUS Document AI (gemini-helium)',
+      category: 'document_ai',
+      action: `Parsed ${docType} Document`,
+      detail: `${result.referenceNumber ? result.referenceNumber + ' — ' : ''}${result.summary}`.slice(0, 220),
+      entityRef: result.matchedJobId || result.referenceNumber || fileName || docType,
+    });
+
+    return res.json({ success: true, result });
+  } catch (err: any) {
+    console.error('[/api/ai/parse-document] error:', err);
+    const status = err?.status === 429 ? 429 : err?.status === 403 ? 403 : 500;
+    return res.status(status).json({ error: err?.message || 'Document AI parsing failed.' });
+  }
+});
+
+// 7. Smart Inbox / WhatsApp Thread Triage (Gemini Interactions API: gemini-helium)
+app.post('/api/ai/triage-thread', async (req: Request, res: Response) => {
+  try {
+    const { threadText, channel } = req.body || {};
+    const text = String(threadText || '').trim();
+    if (!text) {
+      return res.status(400).json({ error: 'Please paste an email or WhatsApp conversation thread.' });
+    }
+    if (!aiClient) {
+      return res.status(503).json({ error: 'Gemini AI service is not configured on this server. Check GEMINI_API_KEY in Settings > Secrets.' });
+    }
+
+    const activeJobsContext = persistedStore.jobs.slice(0, 12).map(j => ({
+      id: j.id,
+      title: j.title,
+      pickup: j.pickupLocation?.name,
+      dropoff: j.deliveryLocation?.name,
+      client: j.clientName,
+      status: j.status,
+    }));
+
+    const interaction = await aiClient.interactions.create({
+      model: 'gemini-helium',
+      store: false,
+      system_instruction:
+        'You are the Freight Conversation Triage Agent for MAXIMUS Global Transport Link. ' +
+        'Analyze the incoming email or WhatsApp thread, summarize it concisely, detect sentiment (Calm, Urgent, or Risk), ' +
+        'extract any booking confirmation details (vessel, voyage, shipping line, ETD, cut-off), extract any freight or per-container FCL/FTL cost lines, ' +
+        'suggest the best matching active shipment ID if relevant, and propose clear recommendedActions — each grounded with a short sourceSnippet quoted from the thread. ' +
+        'Never claim actions have already been executed; they await operator confirmation.',
+      input:
+        `Channel: ${channel || 'email_or_whatsapp'}\n` +
+        `Active Shipments: ${JSON.stringify(activeJobsContext)}\n\n` +
+        `--- CONVERSATION THREAD ---\n${text.slice(0, 15000)}`,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'object',
+          properties: {
+            summary: { type: 'string' },
+            sentiment: { type: 'string', enum: ['Calm', 'Urgent', 'Risk'] },
+            sentimentReason: { type: 'string' },
+            suggestedJobId: { type: 'string' },
+            suggestedJobReason: { type: 'string' },
+            bookingDetails: {
+              type: 'object',
+              properties: {
+                bookingNumber: { type: 'string' },
+                shippingLine: { type: 'string' },
+                vessel: { type: 'string' },
+                voyage: { type: 'string' },
+                etd: { type: 'string' },
+                cutoffDate: { type: 'string' },
+                origin: { type: 'string' },
+                destination: { type: 'string' },
+              },
+            },
+            extractedCharges: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  description: { type: 'string' },
+                  amount: { type: 'number' },
+                  currency: { type: 'string' },
+                  unit: { type: 'string' },
+                  containerRef: { type: 'string' },
+                },
+                required: ['description', 'amount', 'currency'],
+              },
+            },
+            recommendedActions: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  id: { type: 'string' },
+                  type: {
+                    type: 'string',
+                    enum: ['create_job', 'update_booking', 'add_cost_line', 'create_pod_task', 'flag_dispute'],
+                  },
+                  title: { type: 'string' },
+                  detail: { type: 'string' },
+                  sourceSnippet: { type: 'string' },
+                  suggestedValue: { type: 'string' },
+                  amount: { type: 'number' },
+                  currency: { type: 'string' },
+                  containerRef: { type: 'string' },
+                },
+                required: ['id', 'type', 'title', 'detail', 'sourceSnippet'],
+              },
+            },
+          },
+          required: ['summary', 'sentiment', 'sentimentReason', 'extractedCharges', 'recommendedActions'],
+        },
+      },
+    });
+
+    const jsonText = interaction.output_text?.trim();
+    if (!jsonText) {
+      return res.status(502).json({ error: 'Gemini returned an empty triage response.' });
+    }
+    const result = JSON.parse(jsonText);
+
+    appendAuditLog({
+      actorType: 'system_ai',
+      actorName: 'MAXIMUS Inbox Agent (gemini-helium)',
+      category: 'inbox_ai',
+      action: `Triaged Thread (${result.sentiment})`,
+      detail: `${result.summary}`.slice(0, 220),
+      entityRef: result.suggestedJobId || channel || 'thread',
+    });
+
+    return res.json({ success: true, result });
+  } catch (err: any) {
+    console.error('[/api/ai/triage-thread] error:', err);
+    const status = err?.status === 429 ? 429 : err?.status === 403 ? 403 : 500;
+    return res.status(status).json({ error: err?.message || 'Thread triage failed.' });
+  }
 });
 
 // -------------------------------------------------------------

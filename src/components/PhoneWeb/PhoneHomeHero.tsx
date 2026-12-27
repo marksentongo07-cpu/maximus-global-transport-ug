@@ -13,6 +13,7 @@ interface PhoneHomeHeroProps {
   onOfferServices: () => void;
   onBrowseDirectory: () => void;
   onOpenGpsRadar: () => void;
+  onOpenOpsHub?: () => void;
 }
 
 export const PhoneHomeHero: React.FC<PhoneHomeHeroProps> = ({
@@ -25,6 +26,7 @@ export const PhoneHomeHero: React.FC<PhoneHomeHeroProps> = ({
   onOfferServices,
   onBrowseDirectory,
   onOpenGpsRadar,
+  onOpenOpsHub,
 }) => {
   const [copiedAppLink, setCopiedAppLink] = React.useState(false);
   const liveOrigin = typeof window !== 'undefined' ? window.location.origin : 'https://maximus.link';
@@ -191,6 +193,27 @@ export const PhoneHomeHero: React.FC<PhoneHomeHeroProps> = ({
           </div>
         </div>
       </div>
+
+      {onOpenOpsHub && (
+        <button
+          type="button"
+          onClick={onOpenOpsHub}
+          className="w-full p-3.5 rounded-2xl bg-[#0E1E33] hover:bg-[#132944] border border-[#C9A86A]/35 flex flex-wrap items-center justify-between gap-2 text-left transition-all cursor-pointer"
+        >
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-xl bg-[#C9A86A]/15 flex items-center justify-center">
+              <Sparkles className="w-4 h-4 text-[#C9A86A]" />
+            </div>
+            <div>
+              <div className="text-xs font-extrabold text-white">Freight Ops Hub — Rates, Charge Calculators & Document AI</div>
+              <div className="text-[10px] text-slate-400">Parse BL / AWB / AP Invoices, triage WhatsApp/Email threads, track transit legs & audit logs</div>
+            </div>
+          </div>
+          <span className="text-xs font-bold text-[#C9A86A] flex items-center gap-1">
+            Open Hub <ArrowRight className="w-3.5 h-3.5" />
+          </span>
+        </button>
+      )}
     </div>
   );
 };

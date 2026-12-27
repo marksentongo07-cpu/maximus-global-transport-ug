@@ -19,7 +19,8 @@ import {
   Package,
   Building2,
   Lock,
-  Wallet
+  Wallet,
+  Calculator
 } from 'lucide-react';
 import { UserRole, Currency, Language } from '../types';
 import { formatMoney } from '../services/currency';
@@ -244,6 +245,18 @@ export const Navbar: React.FC<NavbarProps> = ({
                 <span>Services</span>
               </button>
 
+              <button 
+                onClick={() => onTabChange('ops')}
+                className={`transition-all whitespace-nowrap flex items-center gap-2 ${
+                  activeTab === 'ops' 
+                    ? 'bg-[#C9A86A] text-[#0A1931] rounded-full px-5 py-2 font-bold shadow-md' 
+                    : 'text-white/70 hover:text-white rounded-full px-4 py-2 font-medium'
+                }`}
+              >
+                <Calculator className="w-4 h-4 shrink-0 text-amber-300" />
+                <span>Rates & AI</span>
+              </button>
+
               {/* Admin Tab near Services */}
               <button 
                 onClick={() => onTabChange('admin')}
@@ -322,6 +335,18 @@ export const Navbar: React.FC<NavbarProps> = ({
               >
                 <Building2 className="w-4 h-4 shrink-0 text-cyan-400" />
                 <span>Services</span>
+              </button>
+
+              <button 
+                onClick={() => onTabChange('ops')}
+                className={`transition-all whitespace-nowrap flex items-center gap-2 ${
+                  activeTab === 'ops' 
+                    ? 'bg-[#C9A86A] text-[#0A1931] rounded-full px-5 py-2 font-bold shadow-md' 
+                    : 'text-white/70 hover:text-white rounded-full px-4 py-2 font-medium'
+                }`}
+              >
+                <Calculator className="w-4 h-4 shrink-0 text-amber-300" />
+                <span>Rates & AI</span>
               </button>
 
               {/* Admin Tab near Services */}
@@ -628,6 +653,18 @@ export const Navbar: React.FC<NavbarProps> = ({
               <Building2 className="w-3.5 h-3.5" />
               <span>Services</span>
             </button>
+
+            <button 
+              onClick={() => onTabChange('ops')} 
+              className={`flex items-center gap-1.5 rounded-full whitespace-nowrap shrink-0 transition-all ${
+                activeTab === 'ops' 
+                  ? 'bg-[#C9A86A] text-[#0A1931] px-4 py-1.5 font-bold shadow-sm' 
+                  : 'text-white/70 hover:text-white px-3 py-1.5'
+              }`}
+            >
+              <Calculator className="w-3.5 h-3.5 text-amber-300" />
+              <span>Rates & AI</span>
+            </button>
           </>
         ) : (
           <>
@@ -689,6 +726,18 @@ export const Navbar: React.FC<NavbarProps> = ({
             >
               <Building2 className="w-3.5 h-3.5" />
               <span>Services</span>
+            </button>
+
+            <button 
+              onClick={() => onTabChange('ops')} 
+              className={`flex items-center gap-1.5 rounded-full whitespace-nowrap shrink-0 transition-all ${
+                activeTab === 'ops' 
+                  ? 'bg-[#C9A86A] text-[#0A1931] px-4 py-1.5 font-bold shadow-sm' 
+                  : 'text-white/70 hover:text-white px-3 py-1.5'
+              }`}
+            >
+              <Calculator className="w-3.5 h-3.5 text-amber-300" />
+              <span>Rates & AI</span>
             </button>
 
             {/* Admin Tab near Services */}
